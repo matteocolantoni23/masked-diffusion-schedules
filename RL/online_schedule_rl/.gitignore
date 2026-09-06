@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# Experiment outputs
+runs/
+runs_debug/
+figures/
+out/
+err/
+*.pt
+
+# ... but keep the final figures shipped with the methods doc
+!docs/figures/
+!docs/figures/**
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

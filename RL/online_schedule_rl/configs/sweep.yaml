@@ -1,0 +1,15 @@
+# Sweep specification: the base config plus the grids to sweep over.
+# Consumed by scripts/run_sweep_local.sh and scripts/slurm_sweep.sh, which
+# launch one training run per (K, n_obs, seed) combination by overriding the
+# corresponding keys in the base config.
+base_config: configs/ppo_equicorr.yaml
+
+grid:
+  K: [4, 8, 16]
+  n_obs: [25, 100, 400]
+  seed: [0, 1, 2]
+
+# Evaluation settings applied after each run.
+eval:
+  n_seeds: 20
+  n_rho_grid: 9

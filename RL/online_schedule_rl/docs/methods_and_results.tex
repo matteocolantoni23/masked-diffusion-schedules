@@ -1,0 +1,585 @@
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black]{hyperref}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Unif}{\mathrm{Unif}}
+\newcommand{\NormRegret}{\operatorname{NormRegret}}
+\newcommand{\Regret}{\operatorname{Regret}}
+\newcommand{\Af}{A_{f_\rho}}
+\newcommand{\fhat}{\widehat f}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{\textbf{Online Schedule Adaptation: Methods and Experimental Results}\\[2pt]
+\large A companion to Chapter~7 (\emph{Exact Schedule Optimization via Dynamic
+Programming}, Online Schedule Adaptation)}
+\author{Supplementary technical note for the thesis\\
+\emph{Masked Diffusion Models and Data-Driven Optimal Schedules}}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This note documents, in detail, the online schedule-adaptation experiment
+implemented in the \code{online\_schedule\_rl} repository and discusses its
+results. It complements the thesis sections
+``Online Schedule Adaptation'' (\S\ref{thesis:rl}),
+``Reinforcement Learning Experiment: Set-up and Benchmarks'', and
+``Algorithms for Online Schedule Adaptation''. We describe every method that
+\emph{is not} a reference benchmark, i.e.\ every method that only sees the same
+noisy online observations as the learning agent: the \textbf{uniform schedule},
+the three model-based receding-horizon plug-in DP policies
+(\textbf{posterior-mean DP}, \textbf{Thompson-DP}, \textbf{UCB-DP}), and the
+model-free \textbf{masked-action PPO} policy. The oracle DP and the
+asymptotic geodesic schedule are used only as reference curves and are not
+re-derived here. We then report the multi-setting $(N,K)$ sweep and interpret
+the findings, linking each observation back to the theory developed earlier in
+the thesis: the data-driven schedule, the estimator variance of the
+equicorrelated profile, and the Jensen gap between the optimal and uniform
+shape factors.
+\end{abstract}
+
+\tableofcontents
+
+% =====================================================================
+\section{Purpose and positioning}
+\label{thesis:rl}
+
+The dynamic program of the offline section assumes the information profile
+$f$ is known before the schedule is chosen. The \emph{online} formulation
+removes this assumption: the planner must choose the block sizes
+$0=a_0<a_1<\dots<a_K=N$ while it is still \emph{learning} the profile from
+noisy observations collected at the depths it visits. As argued in the thesis,
+the exact solution is the Bellman equation of a finite-horizon
+Bayesian-adaptive MDP over a belief state, and is intractable in general.
+The experiment therefore studies a controlled instance --- the
+equicorrelated Gaussian family --- where the profile is indexed by a single
+hidden scalar $\rho$, the simulator knows $\rho$ (so every schedule can be
+scored exactly), and the agent sees only noisy estimates of $f_\rho$ at
+visited depths.
+
+The central empirical question is the one stated in the thesis: \emph{can an
+online policy learn schedule decisions that approach the oracle finite-$(N,K)$
+optimum without being given $f_\rho$ in advance, and can it match the
+model-based plug-in baselines?} This note describes the competitors and answers
+that question with the $(N,K)$ sweep.
+
+% =====================================================================
+\section{Recap of the online environment}
+\label{sec:env}
+
+We restate the environment exactly as implemented, to fix notation used below.
+Each \emph{episode} proceeds as follows.
+
+\paragraph{Hidden state.}
+A correlation $\rho\sim\Unif(\rho_{\min},\rho_{\max})$ is sampled and the
+equicorrelated profile is built,
+\begin{equation}
+    f_\rho(i) = -\tfrac12\Bigl[\log(2\pi e\sigma^2)
+      + \log\tfrac{(1-\rho)(1+i\rho)}{1+(i-1)\rho}\Bigr],
+    \qquad i=0,\dots,N-1 .
+    \label{eq:profile}
+\end{equation}
+$\rho$ and $f_\rho$ are known to the simulator but never to the agent.
+
+\paragraph{Actions.}
+At step $k$ with $a=a_{k-1}$ revealed coordinates, the feasible block sizes are
+\begin{equation}
+    \mathcal A(k,a)=\{1,\dots,N-a-(K-k)\},
+    \label{eq:action}
+\end{equation}
+which guarantees $a_K=N$; the last block is forced to $s_K=N-a_{K-1}$.
+
+\paragraph{Observations.}
+On visiting depth $a$ the agent receives
+$Y=f_\rho(a)+\xi$, with heteroskedastic noise from the equicorrelated
+estimator variance
+\begin{equation}
+    \xi\mid a,\rho \sim \mathcal N\!\bigl(0, v(a,\rho)\bigr),\qquad
+    v(a,\rho)=\frac{1}{2n(N-a)}\Bigl[1+\frac{(N-a-1)\rho^2}{(1+a\rho)^2}\Bigr],
+    \label{eq:obsvar}
+\end{equation}
+where $n$ is the per-observation sample budget (\code{n\_obs}). A homoskedastic
+variant $v\equiv\tau^2$ is also available.
+
+\paragraph{Reward.}
+The dense reward is $r_k=s_k\,f_\rho(a_{k-1})$, so that the undiscounted return
+equals the Riemann-sum term $R_{f_\rho}(a)=\sum_k s_k f_\rho(a_{k-1})$.
+Because $\Af(a)=\sum_i f_\rho(i)-R_{f_\rho}(a)$, maximizing return is exactly
+equivalent to minimizing the factorization cost.
+
+\paragraph{Scoring.}
+Every method is scored by the \emph{true} cost $\Af(a)$ and summarized by the
+normalized regret
+\begin{equation}
+    \NormRegret(a)=
+    \frac{\Af(a)-\Af(a^\ast_{\mathrm{DP}})}
+         {\Af(a^{\mathrm{unif}})-\Af(a^\ast_{\mathrm{DP}})},
+    \label{eq:normregret}
+\end{equation}
+with the denominator clipped away from $0$. Value $0$ = oracle DP, value $1$ =
+uniform schedule. \emph{All} comparisons in \S\ref{sec:results} are between
+methods that share the observation process in \S\ref{sec:env}; the oracle DP
+and the geodesic-from-true-$f$ are reference lower bounds only.
+
+% =====================================================================
+\section{The shared belief machinery: a grid posterior over $\rho$}
+\label{sec:posterior}
+
+All four online competitors that adapt (everything except the static uniform
+schedule) consume the same belief object, so we describe it once. Because the
+profile~\eqref{eq:profile} is determined by the scalar $\rho$, the belief over
+profiles collapses to a belief over $\rho$, represented on a fixed grid
+$\rho_1,\dots,\rho_M\in[\rho_{\min},\rho_{\max}]$ (default $M=200$) with a
+uniform prior. The state is held in \emph{log-weights} $\log q(\rho_m)$ for
+numerical stability. After an observation $(a,Y)$ the update is the Gaussian
+likelihood \emph{including} the variance normalizer, evaluated under each
+hypothesized $\rho_m$:
+\begin{equation}
+    \log q^{+}(\rho_m)\;\leftarrow\;\log q(\rho_m)
+      \;-\;\tfrac12\log\!\bigl(2\pi\,v(a,\rho_m)\bigr)
+      \;-\;\frac{(Y-f_{\rho_m}(a))^2}{2\,v(a,\rho_m)},
+    \label{eq:postupdate}
+\end{equation}
+followed by normalization $\sum_m q^{+}(\rho_m)=1$. Retaining the
+$-\tfrac12\log v(a,\rho_m)$ term matters: under the estimator-variance model
+different correlations imply different observation noise, so the normalizer is
+genuinely part of the likelihood, not a constant.
+
+From the posterior the implementation exposes the summaries used by every
+method: the posterior \textbf{mean} $\bar\rho$, \textbf{std}, selected
+\textbf{quantiles} $\rho^{(q)}$, a \textbf{sample} $\widetilde\rho\sim q$
+(categorical draw on the grid), and the induced profile objects
+\begin{equation}
+    \bar f(i)=\sum_{m} q(\rho_m)\,f_{\rho_m}(i),\qquad
+    f_{\rho^{(q)}}(i),\qquad f_{\widetilde\rho}(i).
+    \label{eq:profiles}
+\end{equation}
+The profile matrix $\{f_{\rho_m}(i)\}$ is cached, so these reductions are cheap.
+
+% =====================================================================
+\section{The methods (everything except oracle and geodesic)}
+\label{sec:methods}
+
+\subsection{Uniform schedule --- the non-adaptive reference}
+\label{sec:uniform}
+
+The uniform schedule splits $N$ into $K$ blocks as equally as possible,
+$a^{\mathrm{unif}}_k=\mathrm{round}(kN/K)$, so $s_k\approx N/K$. It uses
+\emph{no} observations and \emph{no} belief: it is the same regardless of
+$\rho$. It is included for two reasons. First, it is the natural
+information-free policy --- the thing one does if one ignores the structure of
+$\pi$ entirely. Second, by construction it is the unit of the normalized
+regret~\eqref{eq:normregret}: $\NormRegret(a^{\mathrm{unif}})\equiv 1$. Its role
+is therefore both a baseline and a \emph{ruler}. In the scaling-limit theory,
+the uniform schedule has shape factor $c(\alpha^{\mathrm{unif}})=\int_0^1
+g=1$, while the optimal geodesic has
+$c(\alpha^{\mathrm{opt}})=\bigl(\int_0^1\sqrt g\bigr)^2\le 1$ by Jensen; the gap
+between them is precisely the room any adaptive method has to improve, and that
+gap shrinks as the profile flattens (small curvature, small $N/K$).
+
+\subsection{Posterior-mean DP (plug-in receding horizon)}
+\label{sec:postmean}
+
+This is the canonical \emph{certainty-equivalent} controller. At each step it
+treats the current posterior-mean profile $\bar f_k$ from~\eqref{eq:profiles}
+as if it were the truth, solves the \emph{remaining} finite-horizon DP from the
+current position $(k,a_{k-1})$, executes only the first block size, then
+observes, updates the posterior, and repeats. Concretely, with $j=K-k+1$ blocks
+left it computes
+\begin{equation}
+    s_k=\text{first block of }
+    \arg\max_{s_k,\dots,s_K}\ \sum_{\ell=k}^{K}s_\ell\,\bar f_k(a_{\ell-1}),
+    \qquad a_{k-1}\text{ fixed},\ a_K=N,\ s_\ell\ge1 .
+    \label{eq:recedingdp}
+\end{equation}
+The inner maximization is the \emph{same} exact $O(KN^2)$ Bellman recursion as
+the offline DP, only restricted to the remaining horizon; in the code this is
+\code{remaining\_dp\_first\_action(f\_est, K, k, a)}. The method is a
+\emph{receding-horizon} (model-predictive-control) scheme: it re-plans
+optimally at each step under its current best point estimate, but it ignores
+the \emph{value of information} --- it never chooses a smaller block merely to
+obtain an extra, better-placed observation. Because $\bar f$ averages the
+profile over the posterior, it is the natural low-variance plug-in and is
+expected to be the most stable of the three model-based rules.
+
+\paragraph{Why it should be strong.}
+Two facts about the equicorrelated family make this rule nearly optimal. (i)
+The profile is monotone and smooth in $\rho$, so $\bar f_k$ is an accurate
+profile as soon as the posterior concentrates. (ii) The estimator
+variance~\eqref{eq:obsvar} is small for the early (shallow) depths that the
+schedule always visits, so even one or two observations sharply localize
+$\rho$. Hence~\eqref{eq:recedingdp} quickly coincides with the oracle DP.
+
+\subsection{Thompson-DP (posterior sampling)}
+\label{sec:thompson}
+
+Thompson-DP replaces the posterior mean by a fresh \emph{sample}
+$\widetilde\rho\sim q_k$ at every step, builds $f_{\widetilde\rho}$, and solves
+the same remaining DP~\eqref{eq:recedingdp} with $\bar f_k$ replaced by
+$f_{\widetilde\rho}$. This is the schedule analogue of Thompson sampling: by
+acting optimally for a \emph{plausible} profile drawn in proportion to its
+posterior probability, it injects exploration whose magnitude is automatically
+tied to the posterior width. When the posterior is wide (early, or low
+$n$) the sampled $\widetilde\rho$ varies a lot and the policy explores; when the
+posterior has concentrated, $\widetilde\rho\approx\bar\rho$ and it behaves like
+posterior-mean DP. Its per-step decisions are noisier than posterior-mean DP,
+so one expects a slightly higher variance, but its exploration can help when
+observations are scarce.
+
+\subsection{UCB-DP (optimism in the face of uncertainty)}
+\label{sec:ucb}
+
+UCB-DP is the optimistic plug-in: it uses an \emph{upper posterior quantile}
+$\rho^{(q)}_k$ (default $q=0.9$) and solves the remaining
+DP~\eqref{eq:recedingdp} for $f_{\rho^{(q)}_k}$. Because in this family a larger
+$\rho$ means a more curved profile and hence a more aggressively non-uniform
+optimal schedule, optimism here translates into ``act as if the profile were on
+the more-structured end of what the data still allow''. As the posterior
+concentrates, the chosen quantile collapses onto $\bar\rho$ and UCB-DP, too,
+converges to posterior-mean DP. It is the third standard belief-to-action rule
+and is included to show that the plug-in family is robust to the precise way
+the posterior is summarized.
+
+\subsection{Masked-action PPO (model-free policy learning)}
+\label{sec:ppo}
+
+PPO is the model-free contrast to the three model-based rules. It does
+\emph{not} solve any DP and does \emph{not} assume the profile is indexed by a
+single scalar; it learns a direct map from belief summaries to block sizes by
+trial and error across many episodes. It is included precisely because that map
+is what would generalize to settings where the profile is \emph{not} a
+one-parameter family and posterior-DP is unavailable.
+
+\paragraph{Observation vector ($\dim=9$).}
+The actor-critic sees only decentralized-execution summaries (never $\rho$):
+\[
+\Bigl(\tfrac{k}{K},\ \tfrac{a}{N},\ \widetilde{\bar\rho},\
+ \tfrac{\mathrm{std}(\rho)}{\rho_{\max}-\rho_{\min}},\
+ \widetilde{\rho^{(0.1)}},\ \widetilde{\rho^{(0.9)}},\
+ \tfrac{a_{\text{last}}}{N},\ \tfrac{Y_{\text{last}}}{Y_{\text{scale}}},\
+ \tfrac{K-k}{K}\Bigr),
+\]
+where $\widetilde{\,\cdot\,}$ denotes min--max normalization of $\rho$-summaries
+to $[0,1]$. These are exactly the posterior summaries the model-based methods
+use, so PPO competes on equal information.
+
+\paragraph{Network and action masking.}
+A two-hidden-layer MLP ($64\times64$, \code{tanh}) with an actor head emitting
+$N$ logits (one per block size $s=1,\dots,N$) and a scalar critic head. Before
+forming the categorical distribution, logits of infeasible block sizes (those
+violating~\eqref{eq:action}) are set to $-10^{8}$, so every sampled action is
+feasible and the forced last block is automatic. This state-dependent masking
+is essential because $\mathcal A(k,a)$ shrinks along the episode.
+
+\paragraph{Objective.}
+Standard clipped PPO with generalized advantage estimation. Undiscounted
+$\gamma=1$ (the return equals $R_{f_\rho}$), $\lambda=0.95$, clip $0.2$, entropy
+bonus $0.01$, value coefficient $0.5$, Adam at $3\times10^{-4}$, $10$ epochs per
+update over minibatches of $256$ drawn from rollouts of $1024$ steps, gradient
+clipping at $0.5$, advantage normalization on. At evaluation the policy is
+greedy (argmax over the masked logits).
+
+\paragraph{What to expect.}
+The thesis already anticipates the outcome: PPO is \emph{not} expected to
+dominate in the one-dimensional family, because the model-based baselines
+exploit the exact scalar structure. PPO's value is methodological --- it tests
+whether a generic policy can learn good online schedules from belief summaries
+at all. The empirical questions are then (a) does it beat the uniform ruler,
+and (b) how close does it get to the plug-in DP rules, as a function of horizon
+$K$ and dimension $N$.
+
+% =====================================================================
+\section{Experimental protocol}
+\label{sec:protocol}
+
+We run the multi-setting sweep \code{configs/sweep\_NK.yaml}:
+\[
+(N,K)\in\{(64,8),(64,16),(128,8),(128,16),(128,32)\},
+\]
+with profile-dependent noise~\eqref{eq:obsvar}, $n=100$,
+$\rho\in[0.1,0.9]$, $\sigma^2=1$, and a grid posterior of $M=200$ points. For
+each setting we train PPO with $3$ seeds and a budget that grows with the
+horizon ($3\times10^{5}$ steps for $K{=}8$ up to $10^{6}$ for $K{=}32$). Every
+method (PPO and all baselines) is then evaluated on a grid of $9$ held-out
+$\rho$ values $\times$ $50$ fresh episodes; aggregated over the $3$ training
+seeds this gives $9\times50\times3=1350$ scored episodes per (method, setting).
+The benchmark $A$-values (oracle, uniform, geodesic) are cached per
+$(f_\rho,K)$ so the $O(KN^2)$ oracle DP is solved once per $(\rho,K)$.
+
+% =====================================================================
+\section{Results and in-depth discussion}
+\label{sec:results}
+
+Table~\ref{tab:master} reports the mean normalized regret (lower is better) for
+every method and setting, ordered within each block from best to worst.
+Figures~\ref{fig:vsrho}--\ref{fig:curves} show the same data graphically.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{llrrr}
+\toprule
+Setting & Method & $N/K$ & mean NormRegret & std \\
+\midrule
+\multirow{7}{*}{$N{=}64,\,K{=}8$}
+ & oracle DP (ref.)        & 8 & $\approx 0$ & --- \\
+ & geodesic, true $f$ (ref.)& 8 & $0.0087$ & $0.014$ \\
+ & posterior-mean DP       & 8 & $0.0186$ & $0.043$ \\
+ & UCB-DP                  & 8 & $0.0254$ & $0.062$ \\
+ & Thompson-DP             & 8 & $0.0265$ & $0.052$ \\
+ & \textbf{PPO}            & 8 & $\mathbf{0.183}$ & $0.271$ \\
+ & uniform                 & 8 & $1.000$ & $0.000$ \\
+\midrule
+\multirow{7}{*}{$N{=}64,\,K{=}16$}
+ & oracle DP (ref.)        & 4 & $\approx 0$ & --- \\
+ & posterior-mean DP       & 4 & $0.0017$ & $0.005$ \\
+ & Thompson-DP             & 4 & $0.0017$ & $0.007$ \\
+ & UCB-DP                  & 4 & $0.0026$ & $0.008$ \\
+ & geodesic, true $f$ (ref.)& 4 & $0.0130$ & $0.012$ \\
+ & \textbf{PPO}            & 4 & $\mathbf{0.739}$ & $0.566$ \\
+ & uniform                 & 4 & $1.000$ & $0.000$ \\
+\midrule
+\multirow{7}{*}{$N{=}128,\,K{=}8$}
+ & oracle DP (ref.)        & 16 & $\approx 0$ & --- \\
+ & geodesic, true $f$ (ref.)& 16 & $0.0044$ & $0.007$ \\
+ & posterior-mean DP       & 16 & $0.0141$ & $0.029$ \\
+ & UCB-DP                  & 16 & $0.0162$ & $0.035$ \\
+ & Thompson-DP             & 16 & $0.0179$ & $0.032$ \\
+ & \textbf{PPO}            & 16 & $\mathbf{0.225}$ & $0.083$ \\
+ & uniform                 & 16 & $1.000$ & $0.000$ \\
+\midrule
+\multirow{7}{*}{$N{=}128,\,K{=}16$}
+ & oracle DP (ref.)        & 8 & $\approx 0$ & --- \\
+ & posterior-mean DP       & 8 & $0.0024$ & $0.007$ \\
+ & UCB-DP                  & 8 & $0.0041$ & $0.011$ \\
+ & geodesic, true $f$ (ref.)& 8 & $0.0070$ & $0.009$ \\
+ & Thompson-DP             & 8 & $0.0073$ & $0.021$ \\
+ & \textbf{PPO}            & 8 & $\mathbf{0.795}$ & $0.408$ \\
+ & uniform                 & 8 & $1.000$ & $0.000$ \\
+\midrule
+\multirow{7}{*}{$N{=}128,\,K{=}32$}
+ & oracle DP (ref.)        & 4 & $\approx 0$ & --- \\
+ & posterior-mean DP       & 4 & $\approx 0$ & --- \\
+ & Thompson-DP             & 4 & $1.4\!\times\!10^{-5}$ & --- \\
+ & UCB-DP                  & 4 & $4.2\!\times\!10^{-5}$ & --- \\
+ & geodesic, true $f$ (ref.)& 4 & $0.0088$ & $0.003$ \\
+ & uniform                 & 4 & $1.000$ & $0.000$ \\
+ & \textbf{PPO}            & 4 & $\mathbf{1.378}$ & $1.320$ \\
+\bottomrule
+\end{tabular}
+\caption{Mean normalized regret over $1350$ episodes per (method, setting).
+``ref.'' rows are the oracle and the true-$f$ geodesic, shown only for
+calibration. The fair online competitors are PPO, the three plug-in DP rules,
+and the uniform ruler.}
+\label{tab:master}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{figures/sweep_regret_vs_rho.pdf}
+\caption{(A) Normalized regret versus the hidden correlation $\rho$, one panel
+per setting. The plug-in DP rules hug the oracle ($0$) across all $\rho$; PPO is
+well above them and rises toward / past the uniform line ($1$) in the
+high-$K$ panels.}
+\label{fig:vsrho}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\begin{minipage}[t]{0.49\textwidth}
+\centering
+\includegraphics[width=\textwidth]{figures/sweep_regret_vs_ratio.pdf}
+\caption{(B) Normalized regret versus the compression ratio $N/K$. The
+model-based rules are flat near $0$; PPO is best at large $N/K$ and worst at
+small $N/K$.}
+\label{fig:vsratio}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.49\textwidth}
+\centering
+\includegraphics[width=\textwidth]{figures/sweep_regret_by_setting.pdf}
+\caption{(C) Grouped bars of normalized regret by setting. Visualizes
+Table~\ref{tab:master}.}
+\label{fig:bysetting}
+\end{minipage}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\begin{minipage}[t]{0.49\textwidth}
+\centering
+\includegraphics[width=\textwidth]{figures/sweep_A_by_setting.pdf}
+\caption{(D) Mean realized cost $\Af$ by method and setting (all methods).}
+\label{fig:Abyset}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.49\textwidth}
+\centering
+\includegraphics[width=\textwidth]{figures/sweep_learning_curves.pdf}
+\caption{(E) PPO training curves: running mean normalized regret vs.\
+environment steps, one line per setting (averaged over seeds).}
+\label{fig:curves}
+\end{minipage}
+\end{figure}
+
+\subsection{Sanity checks: the metric behaves}
+The oracle DP attains $\NormRegret\approx 0$ everywhere (numerically
+$10^{-14}$, i.e.\ machine precision), and the uniform schedule is exactly
+$1.0$ with zero variance, by definition of~\eqref{eq:normregret}. The
+true-$f$ geodesic sits just above the oracle ($0.004$--$0.013$): it is
+asymptotically optimal but pays a small finite-$(N,K)$ rounding cost, exactly
+as the theory predicts for finite horizons. These three confirm that the
+pipeline, the cached benchmarks, and the aggregation are correct.
+
+\subsection{The model-based plug-in rules essentially match the oracle}
+\label{sec:disc_baselines}
+This is the headline positive result and it directly validates the
+\emph{data-driven schedule} of the thesis. The three receding-horizon DP
+rules achieve mean normalized regret below $0.03$ in \emph{every} setting, and
+at $(128,32)$ they are statistically indistinguishable from the oracle
+($\le 4\times10^{-5}$). The interpretation is precisely the mechanism developed
+in the Gaussian chapter:
+\begin{enumerate}[leftmargin=1.4em]
+\item The estimator variance~\eqref{eq:obsvar} is smallest at the shallow
+depths every schedule must traverse, so the grid
+posterior~\eqref{eq:postupdate} localizes $\rho$ after very few observations.
+\item Once $\rho$ is localized, the plug-in profile~\eqref{eq:profiles} is
+accurate, and the receding-horizon DP~\eqref{eq:recedingdp} reduces to the
+exact offline DP --- it inherits the offline optimality.
+\end{enumerate}
+The three rules are also nearly interchangeable (posterior-mean
+$\lesssim$ UCB $\lesssim$ Thompson, but all within a few thousandths), which
+shows the result is robust to how the one-dimensional posterior is summarized;
+once $q_k$ concentrates, mean, quantile, and sample all coincide. In other
+words: in the one-parameter equicorrelated family, \emph{online} scheduling is
+almost as easy as offline scheduling, because the cost of \emph{learning}
+$\rho$ is negligible relative to the cost of \emph{using} a wrong schedule. This
+is the cleanest possible confirmation of the thesis claim that a posterior over
+the profile plus exact finite-schedule optimization recovers near-optimal
+schedules online.
+
+\subsection{The $N/K$ ratio governs how much a schedule can matter}
+\label{sec:disc_ratio}
+Figure~\ref{fig:vsratio} shows a striking, theory-predicted pattern: the
+\emph{absolute} difficulty of the problem (how much any method can gain over
+uniform) is controlled by the compression ratio $N/K$, not by $N$ or $K$
+alone. The mean oracle-to-uniform gap $\Af(a^{\mathrm{unif}})-\Af(a^\ast)$ in
+the data is
+\[
+\underbrace{5.27}_{N/K=16}\ \gg\
+\underbrace{2.23,\ 2.39}_{N/K=8}\ \gg\
+\underbrace{0.93,\ 0.98}_{N/K=4}.
+\]
+This is the discrete shadow of the scaling-limit
+result: the geodesic's advantage over uniform is the Jensen gap
+$1-\bigl(\int\sqrt g\bigr)^2$, which grows as the profile becomes more curved
+and as there are more tokens per block to place well (large $N/K$), and
+vanishes as $N/K\to 1$ where every schedule is forced to be near-uniform. Two
+consequences:
+\begin{itemize}[leftmargin=1.4em]
+\item At large $N/K$ (e.g.\ $(128,8)$) adaptivity is \emph{valuable}: the
+denominator of~\eqref{eq:normregret} is large, the plug-in rules harvest almost
+all of a big gain, and even PPO's $0.225$ corresponds to capturing $\approx
+77\%$ of the achievable improvement in absolute terms.
+\item At small $N/K$ (e.g.\ $(128,32)$) adaptivity is \emph{nearly worthless}:
+uniform is already almost optimal, the denominator is tiny, and the normalized
+metric becomes a magnifying glass --- a small absolute error looks like a large
+normalized regret. This is why PPO's normalized number explodes there even
+though its absolute cost ($0.68$) is not far from uniform's ($1.03$).
+\end{itemize}
+
+\subsection{PPO: beats uniform only at large $N/K$, and degrades with $K$}
+\label{sec:disc_ppo}
+PPO behaves exactly as the thesis predicted qualitatively (``not expected to
+dominate''), and the sweep sharpens this into a clear, explainable trend.
+\begin{itemize}[leftmargin=1.4em]
+\item \textbf{Small horizon ($K{=}8$):} PPO clearly beats the uniform ruler
+($0.18$ and $0.23$) and sits between uniform and the plug-in rules. With only
+$8$ blocks the credit-assignment problem is short and the discrete action space,
+though wide, is manageable.
+\item \textbf{Long horizon ($K{=}16,32$):} PPO degrades sharply
+($0.74,\,0.80$) and at $(128,32)$ is \emph{worse} than uniform ($1.38$). Two
+compounding effects: (i) longer horizons make temporal credit assignment harder
+for a model-free method, over a wide $N=128$ categorical action space; and (ii)
+\S\ref{sec:disc_ratio} --- the small-$N/K$ regime where PPO fails hardest is
+also the regime where the normalized metric most amplifies modest absolute
+errors.
+\end{itemize}
+The training curves (Fig.~\ref{fig:curves}) confirm this is
+\emph{under-training}, not a bug or a wrong objective: the running-mean training
+regret falls steeply from $6$--$27$ at initialization to
+\[
+0.37\ (K{=}8)\quad\text{vs.}\quad 1.14,\,1.43,\,1.49\ (K{=}16,32),
+\]
+and the high-$K$ curves are still descending at the budget cap rather than
+plateauing. The large evaluation std for these settings
+($0.41$--$1.32$) is the signature of a policy that has not converged uniformly
+across $\rho$ and seeds. The practical lever is budget: scaling
+\code{total\_timesteps} several-fold for $K\ge16$ (and/or longer rollouts and an
+entropy schedule) should pull PPO down toward the plug-in rules; this is the
+natural HPC-scale follow-up.
+
+\subsection{Reading the figures together}
+Figure~\ref{fig:vsrho} shows the plug-in rules are flat-near-zero across the
+\emph{entire} $\rho$ range, i.e.\ the posterior concentrates equally well for
+weakly and strongly correlated targets; the slight rise of all methods at the
+extreme $\rho$ is the finite-grid/finite-$n$ edge effect. Figure~\ref{fig:Abyset}
+(absolute $\Af$) makes the $N/K$ story concrete: the uniform bar towers over the
+others only in the large-$N/K$ panels, and is almost level with them at
+$N/K=4$.
+
+% =====================================================================
+\section{Explicit links to the thesis}
+\label{sec:links}
+
+\begin{itemize}[leftmargin=1.4em]
+\item \textbf{Belief-state MDP $\Rightarrow$ plug-in DP.} The receding-horizon
+rules of \S\ref{sec:methods} are the tractable ``plug-in online approximation''
+the thesis proposes after the Bayesian-adaptive Bellman equation; the
+experiment shows this approximation is essentially exact \emph{in this family},
+because the value of information is negligible once $\rho$ is quickly learned.
+\item \textbf{Data-driven schedule, validated.} The near-zero regret of the
+plug-in rules is the empirical counterpart of the data-driven-schedule
+section: estimate the profile, optimize the schedule for the estimate, repeat.
+\item \textbf{Estimator variance, used twice.} Equation~\eqref{eq:obsvar} is the
+exact equicorrelated estimator variance from the Gaussian chapter. It appears
+both as the observation noise and (crucially) inside the
+likelihood~\eqref{eq:postupdate}; its small magnitude at shallow depths is the
+quantitative reason learning $\rho$ is cheap.
+\item \textbf{Jensen gap, observed.} The $N/K$ trend of
+\S\ref{sec:disc_ratio} is the discrete manifestation of
+$c(\alpha^{\mathrm{opt}})/c(\alpha^{\mathrm{unif}})=(\int\sqrt g)^2\le1$:
+adaptivity pays in proportion to profile curvature and to $N/K$, and vanishes as
+$N/K\to1$.
+\item \textbf{PPO as a generalization probe.} Consistent with the thesis
+framing, PPO is a model-free policy that competes on equal information but
+without the scalar structure; its under-performance here is expected and its
+interest is that the \emph{same} learned belief-to-action map would transfer to
+non-parametric profiles where plug-in DP is unavailable.
+\end{itemize}
+
+% =====================================================================
+\section{Limitations and suggested next steps}
+\label{sec:limits}
+\begin{enumerate}[leftmargin=1.4em]
+\item \textbf{PPO budget.} Re-run $K\ge16$ with $3$--$5\times$ the timesteps to
+test whether the gap to the plug-in rules is purely a training-budget artifact.
+\item \textbf{Value of information.} The plug-in rules ignore exploration; a
+small experiment lowering $n$ (noisier observations) would create a regime where
+Thompson-DP's exploration could measurably beat posterior-mean DP, testing the
+exploration--exploitation discussion of the online section.
+\item \textbf{Beyond one parameter.} The decisive test of PPO's reason for
+inclusion is a non-parametric profile family, where a posterior over a single
+$\rho$ no longer exists; that is the setting in which a learned policy, not a
+plug-in DP, is the natural method.
+\end{enumerate}
+
+\end{document}

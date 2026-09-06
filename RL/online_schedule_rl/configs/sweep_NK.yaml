@@ -1,0 +1,50 @@
+# Multi-setting (N, K) sweep for the equicorrelated-Gaussian study.
+#
+# run_nk_sweep.py merges `base` with each entry of `settings` (N, K go to the
+# top level, total_timesteps goes under ppo) and runs PPO once per train_seed,
+# then evaluates PPO and all baselines on the rho grid. Larger N/K get a larger
+# training budget because the action space and horizon both grow.
+
+base:
+  rho_min: 0.1
+  rho_max: 0.9
+  sigma2: 1.0
+
+  noise_mode: profile
+  obs_noise: 0.1
+  n_obs: 100
+
+  posterior_grid_size: 200
+  initial_observation: true
+
+  reward_mode: dense
+  terminal_bonus: 0.0
+
+  ppo:
+    rollout_steps: 1024
+    minibatch_size: 256
+    update_epochs: 10
+    gamma: 1.0
+    gae_lambda: 0.95
+    clip_coef: 0.2
+    ent_coef: 0.01
+    vf_coef: 0.5
+    learning_rate: 0.0003
+    max_grad_norm: 0.5
+    hidden_sizes: [64, 64]
+    norm_adv: true
+    device: cpu
+
+settings:
+  - {N: 64,  K: 8,  total_timesteps: 300000}
+  - {N: 64,  K: 16, total_timesteps: 400000}
+  - {N: 128, K: 8,  total_timesteps: 500000}
+  - {N: 128, K: 16, total_timesteps: 700000}
+  - {N: 128, K: 32, total_timesteps: 1000000}
+
+train_seeds: [0, 1, 2]
+
+eval:
+  n_seeds: 50
+  n_rho_grid: 9
+  base_seed: 1000
