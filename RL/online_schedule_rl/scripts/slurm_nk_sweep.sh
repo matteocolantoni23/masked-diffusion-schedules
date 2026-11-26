@@ -7,7 +7,7 @@
 #SBATCH --mem=8G
 #SBATCH --partition=stud
 #SBATCH --qos=stud
-#SBATCH --account=3276620
+#SBATCH --account=YOUR_SLURM_ACCOUNT
 
 # Run the whole (N, K) sweep in one job (all settings x seeds, sequentially),
 # then build the sweep figures and summary table.
