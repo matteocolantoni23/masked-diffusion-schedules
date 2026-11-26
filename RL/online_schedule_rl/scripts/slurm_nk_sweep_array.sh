@@ -7,7 +7,7 @@
 #SBATCH --mem=8G
 #SBATCH --partition=stud
 #SBATCH --qos=stud
-#SBATCH --account=3276620
+#SBATCH --account=YOUR_SLURM_ACCOUNT
 #SBATCH --array=0-14          # 5 settings x 3 train seeds = 15 cells (0..14)
 
 # One array task per (setting, train_seed) cell of configs/sweep_NK.yaml.
