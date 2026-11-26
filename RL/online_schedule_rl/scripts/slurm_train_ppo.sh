@@ -7,7 +7,7 @@
 #SBATCH --mem=8G
 #SBATCH --partition=stud
 #SBATCH --qos=stud
-#SBATCH --account=3276620
+#SBATCH --account=YOUR_SLURM_ACCOUNT
 
 # ---- edit these placeholders for your cluster ----------------------------
 # --partition / --qos / --account above are examples; change as needed.
