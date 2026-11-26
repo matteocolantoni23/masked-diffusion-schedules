@@ -7,7 +7,7 @@
 #SBATCH --mem=8G
 #SBATCH --partition=stud
 #SBATCH --qos=stud
-#SBATCH --account=3276620
+#SBATCH --account=YOUR_SLURM_ACCOUNT
 #SBATCH --array=0-26          # 3 K-values x 3 n_obs x 3 seeds = 27 jobs (0..26)
 
 # ---- edit these placeholders for your cluster ----------------------------
